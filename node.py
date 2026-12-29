@@ -74,13 +74,20 @@ def deliver(sender, batch):
 
 log = []                # messages in the order this node shows them
 lamport = 0
+clock = {}              # vector clock: node -> number of its events (send or receive) that we know about
+
+
+def merge(x, y):
+    """Vector clock that covers both x and y: the maximum of every counter."""
+    return {node: max(x.get(node, 0), y.get(node, 0)) for node in x.keys() | y.keys()}
 
 
 def say(text):
     global lamport
     with lock:
         lamport += 1
-        message = {"text": text, "from": NODE_ID, "lamport": lamport}
+        clock[NODE_ID] = clock.get(NODE_ID, 0) + 1
+        message = {"text": text, "from": NODE_ID, "lamport": lamport, "vc": dict(clock)}
         log.append(message)
         send_to_peers("chat", message)
         return message
@@ -89,6 +96,8 @@ def say(text):
 def on_chat(sender, message):
     global lamport
     lamport = max(lamport, message["lamport"]) + 1
+    clock.update(merge(clock, message["vc"]))
+    clock[NODE_ID] = clock.get(NODE_ID, 0) + 1
     log.append(message)
 
 
