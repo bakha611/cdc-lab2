@@ -1,10 +1,105 @@
-"""One node. Start from this file or replace it: any language is fine, only the HTTP API counts."""
+"""One node of the cluster (Lab 2: Logical Clocks).
+
+All data is in memory and guarded by one lock. Everything a node sends to a peer goes through that peer's
+outbox: a numbered queue with one background thread. The thread repeats the oldest messages until the peer
+confirms them, and the peer ignores numbers it has already handled. So every message is handled exactly once
+and in the order it was sent.
+"""
 import json
 import os
+import threading
+import time
+import urllib.request
+from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-NODE_ID = os.environ["NODE_ID"]                 # e.g. "node-a"
-PEERS = os.environ["PEERS"].split(",")          # e.g. ["node-b:8000", "node-c:8000"]
+NODE_ID = os.environ["NODE_ID"]                                     # e.g. "node-a"
+PEERS = {p.split(":")[0]: p for p in os.environ["PEERS"].split(",")}  # e.g. {"node-b": "node-b:8000", ...}
+
+SEND_TIMEOUT = 1        # seconds; connections to a cut node hang, they do not fail
+RETRY_PAUSE = 0.2       # seconds between two attempts
+MAX_BATCH = 100         # messages in one request
+
+lock = threading.RLock()
+outbox_filled = threading.Condition(lock)
+
+# ---------------------------------------------------------------- links between the nodes
+
+outbox = {p: [] for p in PEERS}         # peer -> messages it has not confirmed yet, oldest first
+sent = {p: 0 for p in PEERS}            # peer -> number of the last message put into its outbox
+handled = {p: 0 for p in PEERS}         # peer -> number of the last message handled from it
+
+
+def send_to_peers(kind, data):
+    """Queue a message for every peer. Call with the lock held."""
+    for peer in PEERS:
+        send(peer, kind, data)
+
+
+def send(peer, kind, data):
+    sent[peer] += 1
+    outbox[peer].append({"n": sent[peer], "kind": kind, "data": data})
+    outbox_filled.notify_all()
+
+
+def deliver_forever(peer):
+    """Background thread, one per peer: repeat the oldest messages until the peer confirms them."""
+    while True:
+        with lock:
+            while not outbox[peer]:
+                outbox_filled.wait()
+            batch = outbox[peer][:MAX_BATCH]
+        body = json.dumps({"from": NODE_ID, "batch": batch}).encode()
+        request = urllib.request.Request(f"http://{PEERS[peer]}/deliver", body, {"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(request, timeout=SEND_TIMEOUT) as answer:
+                answer.read()
+        except (OSError, HTTPException):        # unreachable, or the answer was lost: send the same batch again
+            time.sleep(RETRY_PAUSE)
+            continue
+        with lock:
+            del outbox[peer][:len(batch)]
+
+
+def deliver(sender, batch):
+    """A peer sent us a batch. Skip what we already handled: only the confirmation was lost."""
+    with lock:
+        for message in batch:
+            if message["n"] == handled[sender] + 1:
+                HANDLERS[message["kind"]](sender, message["data"])
+                handled[sender] += 1
+
+
+# ---------------------------------------------------------------- chat
+
+log = []                # messages in the order this node shows them
+lamport = 0
+
+
+def say(text):
+    global lamport
+    with lock:
+        lamport += 1
+        message = {"text": text, "from": NODE_ID, "lamport": lamport}
+        log.append(message)
+        send_to_peers("chat", message)
+        return message
+
+
+def on_chat(sender, message):
+    global lamport
+    lamport = max(lamport, message["lamport"]) + 1
+    log.append(message)
+
+
+def get_log():
+    with lock:
+        return {"messages": list(log)}
+
+
+HANDLERS = {"chat": on_chat}
+
+# ---------------------------------------------------------------- HTTP
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -22,16 +117,27 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/health":
             return self.reply(200, {"node": NODE_ID})
-        self.reply(404, {"error": "not implemented"})       # TODO: /log (Part 1), /kv/<key> (Part 4)
+        if self.path == "/log":
+            return self.reply(200, get_log())
+        self.reply(404, {"error": "not found"})
 
     def do_POST(self):
-        self.reply(404, {"error": "not implemented"})       # TODO: /say (Part 1)
+        body = self.body()
+        if self.path == "/say":
+            return self.reply(200, say(body["text"]))
+        if self.path == "/deliver":             # only used by the other nodes
+            deliver(body["from"], body["batch"])
+            return self.reply(200, {})
+        self.reply(404, {"error": "not found"})
 
     def do_PUT(self):
-        self.reply(404, {"error": "not implemented"})       # TODO: /kv/<key> (Part 4)
+        self.reply(404, {"error": "not found"})
 
     def log_message(self, *args):
         pass
 
 
-ThreadingHTTPServer(("0.0.0.0", 8000), Handler).serve_forever()
+if __name__ == "__main__":
+    for name in PEERS:
+        threading.Thread(target=deliver_forever, args=(name,), daemon=True).start()
+    ThreadingHTTPServer(("0.0.0.0", 8000), Handler).serve_forever()
