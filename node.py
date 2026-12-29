@@ -12,6 +12,7 @@ import time
 import urllib.request
 from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import unquote
 
 NODE_ID = os.environ["NODE_ID"]                                     # e.g. "node-a"
 PEERS = {p.split(":")[0]: p for p in os.environ["PEERS"].split(",")}  # e.g. {"node-b": "node-b:8000", ...}
@@ -126,7 +127,44 @@ def get_log():
         return {"messages": list(log)}
 
 
-HANDLERS = {"chat": on_chat}
+# ---------------------------------------------------------------- replicated store
+
+store = {}              # key -> versions [{"value": ..., "vc": ...}], none of them before another one
+written = {}            # key -> last own counter used for a version of this key
+
+
+def put(key, value, context):
+    with lock:
+        written[key] = max(written.get(key, 0), context.get(NODE_ID, 0)) + 1
+        version = {"value": value, "vc": {**context, NODE_ID: written[key]}}
+        add_version(key, version)
+        send_to_peers("version", {"key": key, "version": version})
+        return version
+
+
+def on_version(sender, data):
+    add_version(data["key"], data["version"])
+
+
+def covers(x, y):
+    """True if clock x is equal to y or after it."""
+    return all(x.get(node, 0) >= count for node, count in y.items())
+
+
+def add_version(key, new):
+    """Keep only versions that no other version replaces. Two concurrent versions both stay."""
+    versions = store.setdefault(key, [])
+    if any(covers(old["vc"], new["vc"]) for old in versions):
+        return                                  # we already have this version or a later one
+    store[key] = [old for old in versions if not covers(new["vc"], old["vc"])] + [new]
+
+
+def get(key):
+    with lock:
+        return {"versions": list(store.get(key, []))}
+
+
+HANDLERS = {"chat": on_chat, "version": on_version}
 
 # ---------------------------------------------------------------- HTTP
 
@@ -148,6 +186,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, {"node": NODE_ID})
         if self.path == "/log":
             return self.reply(200, get_log())
+        if self.path.startswith("/kv/"):
+            return self.reply(200, get(unquote(self.path[len("/kv/"):])))
         self.reply(404, {"error": "not found"})
 
     def do_POST(self):
@@ -160,6 +200,9 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(404, {"error": "not found"})
 
     def do_PUT(self):
+        body = self.body()
+        if self.path.startswith("/kv/"):
+            return self.reply(200, put(unquote(self.path[len("/kv/"):]), body["value"], body.get("context") or {}))
         self.reply(404, {"error": "not found"})
 
     def log_message(self, *args):
