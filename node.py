@@ -73,6 +73,8 @@ def deliver(sender, batch):
 # ---------------------------------------------------------------- chat
 
 log = []                # messages in the order this node shows them
+shown = {}              # node -> number of its messages in our log
+waiting = []            # messages that arrived before a message they depend on
 lamport = 0
 clock = {}              # vector clock: node -> number of its events (send or receive) that we know about
 
@@ -88,17 +90,35 @@ def say(text):
         lamport += 1
         clock[NODE_ID] = clock.get(NODE_ID, 0) + 1
         message = {"text": text, "from": NODE_ID, "lamport": lamport, "vc": dict(clock)}
-        log.append(message)
-        send_to_peers("chat", message)
+        send_to_peers("chat", {"message": message, "seen": dict(shown)})
+        show(message)
         return message
 
 
-def on_chat(sender, message):
+def show(message):
+    log.append(message)
+    shown[message["from"]] = shown.get(message["from"], 0) + 1
+
+
+def on_chat(sender, data):
+    """Keep the message aside, then show everything that no longer misses an earlier message."""
+    waiting.append(data)
+    while ready := next((w for w in waiting if can_show(w["seen"])), None):
+        waiting.remove(ready)
+        receive(ready["message"])
+
+
+def can_show(seen):
+    return all(shown.get(node, 0) >= count for node, count in seen.items())
+
+
+def receive(message):
+    """A message counts as received when we show it, so both clocks move here and not in on_chat."""
     global lamport
     lamport = max(lamport, message["lamport"]) + 1
     clock.update(merge(clock, message["vc"]))
     clock[NODE_ID] = clock.get(NODE_ID, 0) + 1
-    log.append(message)
+    show(message)
 
 
 def get_log():
