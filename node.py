@@ -22,6 +22,9 @@ shown = {}
 waiting = []
 store = {}
 used = {}
+balance = 1000
+snapshots = {}
+peer_names = {peer.split(":")[0]: peer for peer in PEERS}
 outgoing = {peer: queue.Queue() for peer in PEERS}
 
 
@@ -84,6 +87,30 @@ def add_version(key, new):
     store[key] = [version for version in versions if not covers(new["vc"], version["vc"])] + [new]
 
 
+def start_snapshot(snapshot_id):
+    snapshots[snapshot_id] = {
+        "balance": balance,
+        "in_flight": {name: [] for name in peer_names},
+        "open": set(peer_names),
+    }
+    for pending in outgoing.values():
+        pending.put(("/_marker", {"from": NODE_ID, "snapshot": snapshot_id}))
+
+
+def receive_money(sender, amount):
+    global balance
+    balance += amount
+    for snapshot in snapshots.values():
+        if sender in snapshot["open"]:
+            snapshot["in_flight"][sender].append(amount)
+
+
+def receive_marker(sender, snapshot_id):
+    if snapshot_id not in snapshots:
+        start_snapshot(snapshot_id)
+    snapshots[snapshot_id]["open"].discard(sender)
+
+
 class Handler(BaseHTTPRequestHandler):
     def reply(self, status, body):
         data = json.dumps(body).encode()
@@ -106,10 +133,22 @@ class Handler(BaseHTTPRequestHandler):
             with lock:
                 versions = store.get(unquote(self.path[len("/kv/"):]), [])
             return self.reply(200, {"versions": versions})
+        if self.path == "/balance":
+            with lock:
+                return self.reply(200, {"balance": balance})
+        if self.path.startswith("/snapshot/"):
+            with lock:
+                snapshot = snapshots.get(self.path[len("/snapshot/"):])
+                if snapshot is not None:
+                    return self.reply(200, {
+                        "done": not snapshot["open"],
+                        "balance": snapshot["balance"],
+                        "in_flight": snapshot["in_flight"],
+                    })
         self.reply(404, {"error": "not implemented"})
 
     def do_POST(self):
-        global lamport
+        global lamport, balance
         if self.path == "/say":
             body = self.body()
             if not isinstance(body.get("text"), str):
@@ -144,6 +183,33 @@ class Handler(BaseHTTPRequestHandler):
             message = self.body()
             with lock:
                 add_version(message["key"], message["version"])
+            return self.reply(200, {})
+        if self.path == "/transfer":
+            body = self.body()
+            target, amount = body.get("to"), body.get("amount")
+            if target not in peer_names or not isinstance(amount, int) or amount <= 0:
+                return self.reply(400, {"error": "unknown node or wrong amount"})
+            with lock:
+                balance -= amount
+                message = {"id": str(uuid.uuid4()), "from": NODE_ID, "amount": amount}
+                outgoing[peer_names[target]].put(("/_money", message))
+            return self.reply(200, {})
+        if self.path == "/_money":
+            message = self.body()
+            with lock:
+                if message["id"] not in seen:
+                    seen.add(message["id"])
+                    receive_money(message["from"], message["amount"])
+            return self.reply(200, {})
+        if self.path == "/snapshot":
+            snapshot_id = str(uuid.uuid4())
+            with lock:
+                start_snapshot(snapshot_id)
+            return self.reply(200, {"id": snapshot_id})
+        if self.path == "/_marker":
+            message = self.body()
+            with lock:
+                receive_marker(message["from"], message["snapshot"])
             return self.reply(200, {})
         self.reply(404, {"error": "not implemented"})
 
